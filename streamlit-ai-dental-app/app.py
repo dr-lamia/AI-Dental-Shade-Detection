@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
@@ -41,6 +42,8 @@ except Exception:
 
 
 APP_VERSION = "ShadeGPT calibrated 3D-Master v2.0"
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_VITA_REFERENCE = APP_DIR / "vita_3d_master_reference_published.csv"
 st.set_page_config(page_title="ShadeGPT – Calibrated Tooth Shade", page_icon="🦷", layout="wide")
 
 st.title("🦷 ShadeGPT – Calibrated Tooth Shade & 3D-Master Mapping")
@@ -274,10 +277,12 @@ def analyze_page():
         uploaded = st.file_uploader("Clinical photograph", type=["jpg", "jpeg", "png"], key="clinical")
     with col_b:
         ref_upload = st.file_uploader(
-            "VITA 3D-Master reference CSV",
+            "Optional VITA 3D-Master reference CSV",
             type=["csv"],
             key="vita_ref",
-            help="Columns: shade,L,a,b. Prefer measurements of the actual physical guide under a defined setup.",
+            help=("Columns: shade,L,a,b. If no file is uploaded, the app uses the built-in "
+                  "published 26-tab VITA 3D-Master reference table. A measured physical-guide "
+                  "reference from your own acquisition setup remains preferred for research."),
         )
 
     if uploaded is None:
@@ -295,6 +300,16 @@ def analyze_page():
             return
     elif "vita_refs" in st.session_state:
         refs = st.session_state["vita_refs"]
+    elif DEFAULT_VITA_REFERENCE.exists():
+        try:
+            refs = validate_reference_table(pd.read_csv(DEFAULT_VITA_REFERENCE))
+            st.caption(
+                "Using the built-in published 26-tab VITA 3D-Master CIELAB reference. "
+                "For prospective research, a measured reference acquired under the study setup is preferred."
+            )
+        except Exception as exc:
+            st.warning(f"Built-in VITA reference could not be loaded: {exc}")
+            refs = None
 
     st.subheader("1. Optical input")
     polarization_mode = st.radio(
@@ -403,12 +418,23 @@ def analyze_page():
 
     map_table = None
     if refs is not None:
-        st.subheader("4. Rayplicker-style regional shade map")
-        map_mode = st.radio("Mapping resolution", ["3 zones", "9 zones", "Detailed"], horizontal=True)
+        st.subheader("4. Regional VITA 3D-Master shade map")
+        st.caption(
+            "The selected tooth ROI is divided into cervical, middle, and incisal regions "
+            "(or a denser grid). Each region is converted to CIELAB and matched to the nearest "
+            "VITA 3D-Master reference using CIEDE2000."
+        )
+        map_mode = st.radio(
+            "Mapping resolution",
+            ["3 zones", "9 zones", "Detailed"],
+            horizontal=True,
+            key="shade_map_resolution",
+        )
         incisal_at_top = st.radio(
             "Incisal edge location in the crop",
             ["Top", "Bottom"],
             horizontal=True,
+            key="shade_map_orientation",
         ) == "Top"
 
         map_table = shade_map_table(
@@ -420,8 +446,47 @@ def analyze_page():
             incisal_at_top=incisal_at_top,
         )
         fig = make_shade_map_figure(roi, map_table, map_mode)
-        st.pyplot(fig)
+
+        left_map, right_map = st.columns([1.45, 1])
+        with left_map:
+            st.pyplot(fig, use_container_width=True)
+        with right_map:
+            if map_mode == "3 zones":
+                ordered = ["cervical", "middle", "incisal"]
+                zone_lookup = {
+                    str(r["region"]).lower(): r for _, r in map_table.iterrows()
+                }
+                st.markdown("**Three-zone shade summary**")
+                for zone in ordered:
+                    r = zone_lookup.get(zone)
+                    if r is not None:
+                        st.metric(
+                            zone.capitalize(),
+                            str(r["shade"]),
+                            delta=f"ΔE00 {float(r['shade_delta_e00']):.2f}",
+                            delta_color="off",
+                        )
+                st.caption(
+                    "Regional shades describe the nearest reference tab for each local CIELAB estimate; "
+                    "they should not be interpreted as separate spectrophotometer measurements."
+                )
+            else:
+                counts = map_table["shade"].value_counts().head(5)
+                st.markdown("**Most frequent mapped shades**")
+                for shade, count in counts.items():
+                    st.write(f"**{shade}** — {int(count)} region(s)")
+
+        png_buffer = BytesIO()
+        fig.savefig(png_buffer, format="png", dpi=300, bbox_inches="tight")
+        png_buffer.seek(0)
         plt.close(fig)
+
+        st.download_button(
+            "Download shade map PNG (300 dpi)",
+            data=png_buffer.getvalue(),
+            file_name=f"vita_3d_master_shade_map_{map_mode.replace(' ', '_').lower()}.png",
+            mime="image/png",
+        )
 
         if map_mode != "Detailed":
             st.dataframe(
@@ -430,15 +495,27 @@ def analyze_page():
                 use_container_width=True,
                 hide_index=True,
             )
+            st.download_button(
+                "Download shade map CSV",
+                data=map_table.to_csv(index=False).encode("utf-8"),
+                file_name=f"vita_3d_master_shade_map_{map_mode.replace(' ', '_').lower()}.csv",
+                mime="text/csv",
+            )
         else:
-            st.caption("Detailed map uses dense local blocks; export the table for the full pixel-region record.")
+            st.caption(
+                "Detailed mode uses dense local blocks; export the table for the full regional record."
+            )
             st.download_button(
                 "Download detailed shade map CSV",
                 data=map_table.to_csv(index=False).encode("utf-8"),
                 file_name="detailed_vita_3d_master_map.csv",
                 mime="text/csv",
             )
-
+    else:
+        st.info(
+            "Shade-map generation requires a VITA 3D-Master CIELAB reference table. "
+            "Upload a measured reference CSV or restore the built-in published reference file."
+        )
     st.subheader("5. Color-change comparison")
     delta_prev = None
     if st.button("Save current CIELAB as previous"):
